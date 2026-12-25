@@ -49,6 +49,29 @@ def is_link_active(share_data):
         
     return True, "Valid"
 
+# 3. Helper: Who is asking?
+# Supabase checks the login token, so the user id can't be faked by the caller.
+# Returns (user_id, None) when signed in, or (None, error response) when not.
+def get_signed_in_user():
+    scheme, _, token = request.headers.get('Authorization', '').partition(' ')
+    token = token.strip()
+    if scheme.lower() != 'bearer' or not token or not token.isascii():
+        return None, (jsonify({"error": "Please sign in"}), 401)
+
+    try:
+        result = supabase.auth.get_user(token)
+    except Exception as e:
+        print(f"Login Check Error: {type(e).__name__}")
+        status = getattr(e, 'status', None) or 500
+        if 400 <= status < 500 and status != 429:
+            return None, (jsonify({"error": "Your login is not valid. Please sign in again."}), 401)
+        # Supabase itself is unreachable or busy, so the token may be fine
+        return None, (jsonify({"error": "Could not check your login. Please try again."}), 503)
+
+    if not result or not result.user or not result.user.id:
+        return None, (jsonify({"error": "Your login is not valid. Please sign in again."}), 401)
+    return result.user.id, None
+
 # Root route for API Health Check & Guidance
 @app.route('/', methods=['GET'])
 def home():
@@ -60,9 +83,17 @@ def home():
         "note": "If you are on Vercel, this means the Frontend build might have failed or routing is misconfigured."
     })
 
-# 3. API Route: UPLOAD FILE
+# 4. API Route: UPLOAD FILE
 @app.route('/upload', methods=['POST'])
 def upload_file():
+    # Guests may upload, but the file then belongs to nobody.
+    # If a login is sent it must be valid, so a file never loses its owner silently.
+    user_id = None
+    if request.headers.get('Authorization'):
+        user_id, denied = get_signed_in_user()
+        if denied:
+            return denied
+
     try:
         if 'file' not in request.files:
             return jsonify({"error": "No file part"}), 400
@@ -102,8 +133,6 @@ def upload_file():
         # C. Calculate Expiry Time (FIXED: Using UTC Aware Time)
         expires_at = datetime.now(timezone.utc) + timedelta(minutes=expiry_mins)
         
-        user_id = request.form.get('user_id')
-
         # D. Save Metadata to Database (The Ledger)
         data = {
             "id": unique_id,
@@ -129,7 +158,7 @@ def upload_file():
         print(f"Upload Error: {e}")
         return jsonify({"error": str(e)}), 500
 
-# 4. API Route: ACCESS FILE (Zero Trust Logic)
+# 5. API Route: ACCESS FILE (Zero Trust Logic)
 @app.route('/access/<share_id>', methods=['GET'])
 def access_file(share_id):
     ip = request.remote_addr
@@ -201,30 +230,26 @@ def access_file(share_id):
         print(f"Access Error: {e}")
         return jsonify({"error": str(e)}), 500
 
-# 5. API Route: MONITORING LOGS
+# 6. API Route: MONITORING LOGS
 @app.route('/logs', methods=['GET'])
 def get_logs():
+    user_id, denied = get_signed_in_user()
+    if denied:
+        return denied
+
     try:
         time_range = request.args.get('range', 'all')
         sort_by = request.args.get('sort', 'newest')
-        user_id = request.args.get('user_id')
-        
-        # Base Query
-        query = supabase.table("access_logs").select("*")
 
-        # User Filtering (Personal Ownership)
-        # User Filtering (Personal Ownership)
-        # Refactored to be robust against missing Foreign Keys
-        if user_id and user_id != 'undefined':
-             # Step 1: Get all share IDs owned by this user
-             user_shares_res = supabase.table("shares").select("id").eq("user_id", user_id).execute()
-             user_share_ids = [item['id'] for item in user_shares_res.data]
-             
-             if not user_share_ids:
-                 return jsonify([]) # User has no files, so no logs
-                 
-             # Step 2: Query logs for these files
-             query = query.in_("file_id", user_share_ids)
+        # Step 1: Get all share IDs owned by this user
+        user_shares_res = supabase.table("shares").select("id").eq("user_id", user_id).execute()
+        user_share_ids = [item['id'] for item in user_shares_res.data]
+
+        if not user_share_ids:
+            return jsonify([]) # User has no files, so no logs
+
+        # Step 2: Query logs for these files only
+        query = supabase.table("access_logs").select("*").in_("file_id", user_share_ids)
         
         # Apply Logic for Sort
         if sort_by == 'oldest':
@@ -266,37 +291,31 @@ def get_logs():
         print(f"Logs Error: {e}")
         return jsonify({"error": str(e)}), 500
 
-# 6. API Route: DASHBOARD STATS
+# 7. API Route: DASHBOARD STATS
 @app.route('/stats', methods=['GET'])
 def get_stats():
+    user_id, denied = get_signed_in_user()
+    if denied:
+        return denied
+
     try:
-        user_id = request.args.get('user_id')
         now_iso = datetime.now(timezone.utc).isoformat()
         
-        # Helper params for user filtering
-        filter_user_shares = lambda q: q.eq("user_id", user_id) if (user_id and user_id != 'undefined') else q
-        # For logs, we need to join again
-        
         # 1. Total Uploads
-        q_total = supabase.table("shares").select("*", count='exact', head=True)
-        q_total = filter_user_shares(q_total)
+        q_total = supabase.table("shares").select("*", count='exact', head=True).eq("user_id", user_id)
         res_total = q_total.execute()
         total_uploads = res_total.count if res_total.count is not None else 0
 
         # 2. Active Links (Expires later than now)
-        q_active = supabase.table("shares").select("*", count='exact', head=True).gt("expires_at", now_iso)
-        q_active = filter_user_shares(q_active)
+        q_active = supabase.table("shares").select("*", count='exact', head=True).gt("expires_at", now_iso).eq("user_id", user_id)
         res_active = q_active.execute()
         active_links = res_active.count if res_active.count is not None else 0
 
         # 3. Threats Blocked (Status contains "Denied")
         threats_blocked = 0
         try:
-             q_threats = supabase.table("access_logs").select("*", count='exact', head=True).like("status", "%Denied%")
-             if user_id and user_id != 'undefined':
-                  # Filter logs by user_id via join
-                  q_threats = supabase.table("access_logs").select("*, shares!inner(user_id)", count='exact', head=True).like("status", "%Denied%").eq("shares.user_id", user_id)
-                  
+             # Filter logs by user_id via join
+             q_threats = supabase.table("access_logs").select("*, shares!inner(user_id)", count='exact', head=True).like("status", "%Denied%").eq("shares.user_id", user_id)
              res_threats = q_threats.execute()
              threats_blocked = res_threats.count if res_threats.count is not None else 0
         except Exception:
@@ -307,11 +326,7 @@ def get_stats():
         try:
             one_day_ago = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
             
-            # Base Query
-            q_activity = supabase.table("access_logs").select("accessed_at")
-            
-            if user_id and user_id != 'undefined':
-                 q_activity = supabase.table("access_logs").select("accessed_at, shares!inner(user_id)").eq("shares.user_id", user_id)
+            q_activity = supabase.table("access_logs").select("accessed_at, shares!inner(user_id)").eq("shares.user_id", user_id)
             
             q_activity = q_activity.gte("accessed_at", one_day_ago)
             res_activity = q_activity.execute()

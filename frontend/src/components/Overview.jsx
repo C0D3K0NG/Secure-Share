@@ -13,7 +13,7 @@ const Card = ({ children, className, delay = 0 }) => (
     </motion.div>
 );
 
-import { supabase } from '../supabaseClient';
+import { authHeaders } from '../supabaseClient';
 
 const Overview = ({ setActiveTab }) => {
     const [stats, setStats] = useState({
@@ -27,14 +27,7 @@ const Overview = ({ setActiveTab }) => {
     useEffect(() => {
         const fetchStats = async () => {
             try {
-                const { data: { session } } = await supabase.auth.getSession();
-                const userId = session?.user?.id;
-
-                const url = userId
-                    ? `/api/stats?user_id=${userId}`
-                    : '/api/stats';
-
-                const res = await fetch(url);
+                const res = await fetch('/api/stats', { headers: await authHeaders() });
                 if (res.ok) {
                     const data = await res.json();
                     setStats(data);

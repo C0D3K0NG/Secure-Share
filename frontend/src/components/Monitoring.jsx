@@ -20,7 +20,7 @@ const SORT_OPTIONS = [
   { label: 'Status: Denied', value: 'status_denied' },
 ];
 
-import { supabase } from '../supabaseClient';
+import { authHeaders } from '../supabaseClient';
 
 // ... (existing imports)
 
@@ -47,15 +47,9 @@ const Monitoring = () => {
   const fetchLogs = async () => {
     setRefreshing(true);
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      const userId = session?.user?.id;
-
-      let url = `/api/logs?range=${timeFilter}&sort=${sortBy}`;
-      if (userId) {
-        url += `&user_id=${userId}`;
-      }
-
-      const res = await fetch(url);
+      const res = await fetch(`/api/logs?range=${timeFilter}&sort=${sortBy}`, {
+        headers: await authHeaders(),
+      });
       if (res.ok) {
         const data = await res.json();
         setLogs(data);
