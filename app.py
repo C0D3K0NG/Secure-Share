@@ -60,20 +60,6 @@ def home():
         "note": "If you are on Vercel, this means the Frontend build might have failed or routing is misconfigured."
     })
 
-@app.route('/debug-files', methods=['GET'])
-def debug_files():
-    import os
-    try:
-        root_files = os.listdir('.')
-        dist_files = os.listdir('./dist') if os.path.exists('./dist') else "dist folder not found"
-        return jsonify({
-            "cwd": os.getcwd(),
-            "root_files": root_files,
-            "dist_files": dist_files
-        })
-    except Exception as e:
-        return jsonify({"error": str(e)})
-
 # 3. API Route: UPLOAD FILE
 @app.route('/upload', methods=['POST'])
 def upload_file():
@@ -160,7 +146,25 @@ def access_file(share_id):
 
         # B. Validate Policy (Expiry & Counts)
         is_valid, reason = is_link_active(share_data)
-        
+        denied_code = 403
+
+        # C. Use up one view (before logging, so the log shows the real outcome).
+        # This only succeeds if nobody else used a view since we read the count,
+        # so several people opening the link at once can't go over the limit.
+        new_count = share_data['current_views'] + 1
+        if is_valid:
+            counted = (
+                supabase.table("shares")
+                .update({"current_views": new_count})
+                .eq("id", share_id)
+                .eq("current_views", share_data['current_views'])
+                .execute()
+            )
+            if not counted.data:
+                is_valid = False
+                reason = "Link is being opened by someone else. Please try again."
+                denied_code = 409
+
         # Log attempt (Honeypot) - Log BEFORE returning error
         log_entry = {
             "file_id": share_id,
@@ -178,11 +182,7 @@ def access_file(share_id):
 
         if not is_valid:
             print(f"Access Denied: {reason}")
-            return jsonify({"error": reason}), 403
-
-        # C. Increment View Count (Audit Trail)
-        new_count = share_data['current_views'] + 1
-        supabase.table("shares").update({"current_views": new_count}).eq("id", share_id).execute()
+            return jsonify({"error": reason}), denied_code
 
         # D. Generate One-Time Signed URL (The Key)
         signed_url_res = supabase.storage.from_(BUCKET_NAME).create_signed_url(
